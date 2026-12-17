@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/samuelba/actions/compare/v1.1.0...v1.2.0) (2026-12-17)
+
+
+### Features
+
+* clean up the notes of every open release pull request (@samuelba) ([efea7c2](https://github.com/samuelba/actions/commit/efea7c2f4ab4e58eadd2ebd4647ea5aa0fd14a9e))
+
 ## [1.1.0](https://github.com/samuelba/actions/compare/v1.0.1...v1.1.0) (2026-11-08)
 
 
