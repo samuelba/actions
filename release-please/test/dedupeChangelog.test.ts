@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
   appendCommitAuthors,
+  changedChangelogs,
   commitAuthorsEnabled,
   omitCopiedCommitEntries,
   omitMergeCommitEntries,
@@ -232,5 +233,46 @@ describe('commitAuthorsEnabled', () => {
         packages: { '.': { 'include-commit-authors': false } },
       }),
     ).toBe(false)
+  })
+})
+
+describe('changedChangelogs', () => {
+  const config = {
+    packages: {
+      'vpn-applet': { 'changelog-path': 'CHANGELOG.md' },
+      'network-applet': {},
+      'weather-applet': { 'changelog-path': '/docs/weather.md' },
+    },
+  }
+
+  test('picks the changelog of the package that the pull request releases', () => {
+    const changed = ['.release-please-manifest.json', 'network-applet/CHANGELOG.md']
+
+    expect(changedChangelogs(config, changed)).toEqual(['network-applet/CHANGELOG.md'])
+  })
+
+  test('picks every changelog of a pull request that releases several packages', () => {
+    const changed = ['docs/weather.md', 'vpn-applet/CHANGELOG.md']
+
+    expect(changedChangelogs(config, changed)).toEqual([
+      'vpn-applet/CHANGELOG.md',
+      'docs/weather.md',
+    ])
+  })
+
+  test('reads the root package and the top-level changelog path', () => {
+    const root = { 'changelog-path': 'docs/CHANGES.md', packages: { '.': {} } }
+
+    expect(changedChangelogs(root, ['docs/CHANGES.md', 'CHANGELOG.md'])).toEqual([
+      'docs/CHANGES.md',
+    ])
+  })
+
+  test('uses only the given changelog, and only when the pull request changes it', () => {
+    const changed = ['network-applet/CHANGELOG.md', 'NOTES.md']
+
+    expect(changedChangelogs(config, changed, './NOTES.md')).toEqual(['NOTES.md'])
+    expect(changedChangelogs(config, changed, '/NOTES.md')).toEqual(['NOTES.md'])
+    expect(changedChangelogs(config, changed, 'vpn-applet/CHANGELOG.md')).toEqual([])
   })
 })

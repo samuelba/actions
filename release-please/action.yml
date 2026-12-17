@@ -1,7 +1,7 @@
 name: Release Please with deduplicated notes
 description: >-
-  Run release-please, then drop merge commits and rebased copies of commits from the changelog and
-  the body of the open release pull request.
+  Run release-please, then drop merge commits and rebased copies of commits from the changelogs
+  and the bodies of the open release pull requests.
 
 inputs:
   token:
@@ -19,8 +19,9 @@ inputs:
     description: Branch the release pull request targets.
     default: main
   changelog-path:
-    description: Changelog that release-please writes.
-    default: CHANGELOG.md
+    description: >-
+      The only changelog to clean up. By default, the config tells which changelog each release pull
+      request writes.
   dedupe:
     description: >-
       Set to false to keep merge commits and rebased copies in the release notes. Commit authors are
@@ -47,8 +48,11 @@ outputs:
     description: Commit the created release points at.
     value: ${{ steps.release.outputs.sha }}
   pr:
-    description: JSON of the release pull request that this run opened or updated.
+    description: JSON of the first release pull request that this run opened or updated.
     value: ${{ steps.release.outputs.pr }}
+  prs:
+    description: JSON array of all release pull requests that this run opened or updated.
+    value: ${{ steps.release.outputs.prs }}
 
 runs:
   using: composite
@@ -61,57 +65,77 @@ runs:
         manifest-file: ${{ inputs.manifest-file }}
         target-branch: ${{ inputs.target-branch }}
 
-    - if: steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true'
+    # release-please leaves out the pull requests it did not change, and those may still need the
+    # cleanup. Searching by label misses a pull request that release-please opened moments ago.
+    - name: Find the open release pull requests
+      id: pulls
+      if: steps.release.outputs.release_created != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PRS_JSON: ${{ steps.release.outputs.prs }}
+        BRANCH: release-please--branches--${{ inputs.target-branch }}
+        TARGET_BRANCH: ${{ inputs.target-branch }}
+      run: |
+        set -euo pipefail
+        updated=$(jq -c '[.[].number]' <<< "${PRS_JSON:-[]}")
+        open=$(gh pr list --repo "$REPO" --base "$TARGET_BRANCH" --state open --limit 1000 \
+          --json number,headRefName,isCrossRepository)
+        numbers=$(jq -r --argjson updated "$updated" --arg branch "$BRANCH" '
+          map(select(.isCrossRepository | not)
+            | select(.headRefName == $branch or (.headRefName | startswith($branch + "--")))
+            | .number) + $updated | unique | join(" ")' <<< "$open")
+        printf 'numbers=%s\n' "$numbers" >> "$GITHUB_OUTPUT"
+
+    - if: steps.pulls.outputs.numbers != ''
       uses: actions/checkout@v7
       with:
         token: ${{ inputs.token }}
         ref: ${{ inputs.target-branch }}
 
-    - if: steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true'
+    - if: steps.pulls.outputs.numbers != ''
       uses: actions/setup-node@v7
       with:
         node-version: ${{ inputs.node-version }}
 
     - name: Clean up the release notes
-      if: steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true'
+      if: steps.pulls.outputs.numbers != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}
-        PR_JSON: ${{ steps.release.outputs.pr }}
+        PULLS: ${{ steps.pulls.outputs.numbers }}
         CHANGELOG: ${{ inputs.changelog-path }}
         CONFIG: ${{ inputs.config-file }}
         DEDUPE: ${{ inputs.dedupe }}
       run: |
         set -euo pipefail
-        # Searching by label misses a pull request that release-please opened moments ago.
-        pr=$(jq -r '.number' <<< "$PR_JSON")
-        case "$pr" in
-          '' | null | *[!0-9]*)
-            printf 'release-please returned no pull request number\n' >&2
-            exit 1
-            ;;
-        esac
         # Copied out of the action directory, which is the workspace when a repo runs its own copy.
         script="${RUNNER_TEMP}/dedupeChangelog.ts"
         body="${RUNNER_TEMP}/release-pr-body.md"
+        changed="${RUNNER_TEMP}/release-pr-files.txt"
         cp "${GITHUB_ACTION_PATH}/src/dedupeChangelog.ts" "$script"
-        gh pr checkout "$pr"
-        gh pr view "$pr" --json body --jq .body > "$body"
-        cp "$body" "${body}.orig"
-        node "$script" \
-          --repo "$REPO" \
-          --changelog "$CHANGELOG" \
-          --config "$CONFIG" \
-          --dedupe "$DEDUPE" \
-          --pull-request-body "$body"
-        if ! git diff --quiet -- "$CHANGELOG"; then
-          git add "$CHANGELOG"
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "chore: clean up the release notes"
-          git push
-        fi
-        if ! cmp -s "$body" "${body}.orig"; then
-          gh pr edit "$pr" --body-file "$body"
-        fi
+        for pr in $PULLS; do
+          printf 'Cleaning up #%s\n' "$pr"
+          gh pr checkout "$pr"
+          gh pr view "$pr" --json body --jq .body > "$body"
+          cp "$body" "${body}.orig"
+          gh api --paginate "repos/${REPO}/pulls/${pr}/files" --jq '.[].filename' > "$changed"
+          node "$script" \
+            --repo "$REPO" \
+            --config "$CONFIG" \
+            --changed-files "$changed" \
+            --dedupe "$DEDUPE" \
+            --pull-request-body "$body" \
+            ${CHANGELOG:+--changelog "$CHANGELOG"}
+          if ! git diff --quiet; then
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --all -m "chore: clean up the release notes"
+            git push
+          fi
+          if ! cmp -s "$body" "${body}.orig"; then
+            gh pr edit "$pr" --body-file "$body"
+          fi
+        done
