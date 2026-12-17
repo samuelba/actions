@@ -1,7 +1,7 @@
 # release-please
 
 Runs [release-please](https://github.com/googleapis/release-please) and then cleans up the notes of
-the open release pull request:
+every open release pull request:
 
 - Entries for merge commits are dropped, so a pull request merged with a merge commit shows up once.
 - A later commit that repeats both the subject and the diff of an earlier one in the same section is
@@ -13,8 +13,11 @@ the open release pull request:
 
 Set the `dedupe` input to `false` to keep merge commits and copies. Authors are still added.
 
-Both `CHANGELOG.md` on the release branch and the pull request body are updated. Sections left
+Both the changelog on the release branch and the pull request body are updated. Sections left
 without entries are removed.
+
+In a monorepo, the config tells which changelog each pull request writes, so
+`separate-pull-requests` needs no extra input. Set `changelog-path` to clean up one changelog only.
 
 ## Usage
 
@@ -66,11 +69,12 @@ approve pull requests" in the repository's Actions settings.
 | `config-file`    | `release-please-config.json`    |
 | `manifest-file`  | `.release-please-manifest.json` |
 | `target-branch`  | `main`                          |
-| `changelog-path` | `CHANGELOG.md`                  |
+| `changelog-path` | from the config                 |
 | `dedupe`         | `true`                          |
 | `node-version`   | `24`                            |
 
 ## Outputs
 
-`release_created`, `tag_name`, `version`, `major`, `sha` and `pr`, passed through from
-release-please. `pr` is the JSON of the release pull request, not its number.
+`release_created`, `tag_name`, `version`, `major`, `sha`, `pr` and `prs`, passed through from
+release-please. `pr` is the JSON of the first release pull request, not its number, and `prs` is the
+JSON array of all of them.

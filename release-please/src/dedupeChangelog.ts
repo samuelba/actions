@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { posix, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const BULLET = /^[*-] /
@@ -11,6 +11,7 @@ const THEMATIC_BREAK = /^---\s*$/
 const COMMIT_URL = /\/commit\/([0-9a-f]{7,40})\b/i
 const COMMIT_LINK = /\s*\(\[[0-9a-f]{7,40}\]\([^)]*\/commit\/[0-9a-f]{7,40}\)\)/gi
 const FIRST_COMMIT_LINK = /\s*\(\[[0-9a-f]{7,40}\]\([^)]*\/commit\/[0-9a-f]{7,40}\)\)/i
+const DEFAULT_CHANGELOG = 'CHANGELOG.md'
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const DIFF_BUFFER_BYTES = 64 * 1024 * 1024
 
@@ -47,6 +48,7 @@ export function appendCommitAuthors(
 
 interface PackageConfig {
   'include-commit-authors'?: boolean
+  'changelog-path'?: string
   [option: string]: unknown
 }
 
@@ -59,6 +61,28 @@ export function commitAuthorsEnabled(config: ReleasePleaseConfig): boolean {
   const packages = Object.values(config.packages ?? {})
   if (packages.length === 0) return fallback
   return packages.some((entry) => (entry['include-commit-authors'] ?? fallback) === true)
+}
+
+export function changedChangelogs(
+  config: ReleasePleaseConfig,
+  changedFiles: readonly string[],
+  changelogPath?: string,
+): string[] {
+  const candidates =
+    changelogPath === undefined ? configuredChangelogs(config) : [repoPath('.', changelogPath)]
+  return [...new Set(candidates)].filter((path) => changedFiles.includes(path))
+}
+
+function configuredChangelogs(config: ReleasePleaseConfig): string[] {
+  return Object.entries(config.packages ?? {}).map(([packagePath, options]) => {
+    const path = options['changelog-path'] ?? config['changelog-path'] ?? DEFAULT_CHANGELOG
+    return repoPath(packagePath, path)
+  })
+}
+
+// As in release-please, a leading slash means the root of the repo.
+function repoPath(packagePath: string, path: string): string {
+  return path.startsWith('/') ? path.replace(/^\/+/, '') : posix.join(packagePath, path)
 }
 
 function withAuthor(line: string, authors: ReadonlyMap<string, string>): string {
@@ -160,20 +184,21 @@ function isDirectRun(): boolean {
 
 function main(): void {
   const args = parseArgs(process.argv.slice(2))
-  const changelog = readFileSync(args.changelogPath, 'utf8')
-  const pullRequestBody = args.pullRequestBodyPath
-    ? readFileSync(args.pullRequestBodyPath, 'utf8')
-    : undefined
-  const commit = commitLookup(args.repo)
-  const texts = [changelog, pullRequestBody ?? '']
-  const deduped = args.dedupe ? dedupe(args.repo, texts, commit) : texts
-  const isAuthorsEnabled =
-    args.configPath !== undefined && commitAuthorsEnabled(readConfig(args.configPath))
-  const [nextChangelog, nextBody] = isAuthorsEnabled ? withCommitAuthors(deduped, commit) : deduped
-  replaceIfChanged(args.changelogPath, changelog, nextChangelog ?? changelog)
-  if (args.pullRequestBodyPath && pullRequestBody !== undefined) {
-    replaceIfChanged(args.pullRequestBodyPath, pullRequestBody, nextBody ?? pullRequestBody)
+  const config = readConfig(args.configPath)
+  const changedFiles = readFileSync(args.changedFilesPath, 'utf8').split('\n')
+  const changelogs = changedChangelogs(config, changedFiles, args.changelogPath)
+  if (args.changelogPath !== undefined && changelogs.length === 0) {
+    process.stderr.write(`the pull request does not change ${args.changelogPath}\n`)
   }
+  const paths = [args.pullRequestBodyPath, ...changelogs]
+  const texts = paths.map((path) => readFileSync(path, 'utf8'))
+  const commit = commitLookup(args.repo)
+  const deduped = args.dedupe ? dedupe(args.repo, texts, commit) : texts
+  const cleaned = commitAuthorsEnabled(config) ? withCommitAuthors(deduped, commit) : deduped
+  paths.forEach((path, index) => {
+    const [current, next] = [texts[index], cleaned[index]]
+    if (next !== undefined && next !== current) writeFileSync(path, next)
+  })
 }
 
 function dedupe(repo: string, texts: readonly string[], commit: CommitLookup): string[] {
@@ -185,7 +210,7 @@ function dedupe(repo: string, texts: readonly string[], commit: CommitLookup): s
 
 // Only the commits of the pull request body, so older releases in the changelog stay as they are.
 function withCommitAuthors(texts: readonly string[], commit: CommitLookup): string[] {
-  const [, pullRequestBody = ''] = texts
+  const [pullRequestBody = ''] = texts
   const authors = new Map<string, string>()
   for (const sha of commitShas([pullRequestBody])) {
     const author = commit(sha).author
@@ -278,21 +303,19 @@ function commitInfo(repo: string, sha: string): CommitInfo {
   return { parents, author: typeof name === 'string' && name !== '' ? name : undefined }
 }
 
-function replaceIfChanged(path: string, current: string, next: string): void {
-  if (current !== next) writeFileSync(path, next)
-}
-
 interface CliArgs {
   repo: string
-  changelogPath: string
-  pullRequestBodyPath: string | undefined
-  configPath: string | undefined
+  changelogPath: string | undefined
+  changedFilesPath: string
+  pullRequestBodyPath: string
+  configPath: string
   dedupe: boolean
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
   let repo: string | undefined
   let changelogPath: string | undefined
+  let changedFilesPath: string | undefined
   let pullRequestBodyPath: string | undefined
   let configPath: string | undefined
   let dedupe = true
@@ -303,6 +326,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     if (!value || value.startsWith('--')) throw new Error(`${flag ?? 'argument'} needs a value`)
     if (flag === '--repo') repo = value
     else if (flag === '--changelog') changelogPath = value
+    else if (flag === '--changed-files') changedFilesPath = value
     else if (flag === '--pull-request-body') pullRequestBodyPath = value
     else if (flag === '--config') configPath = value
     else if (flag === '--dedupe') dedupe = parseBoolean(flag, value)
@@ -310,8 +334,10 @@ function parseArgs(argv: readonly string[]): CliArgs {
     index += 2
   }
   if (!repo || !REPO_NAME.test(repo)) throw new Error('--repo must be owner/name')
-  if (!changelogPath) throw new Error('--changelog is required')
-  return { repo, changelogPath, pullRequestBodyPath, configPath, dedupe }
+  if (!changedFilesPath) throw new Error('--changed-files is required')
+  if (!pullRequestBodyPath) throw new Error('--pull-request-body is required')
+  if (!configPath) throw new Error('--config is required')
+  return { repo, changelogPath, changedFilesPath, pullRequestBodyPath, configPath, dedupe }
 }
 
 function parseBoolean(flag: string, value: string): boolean {
